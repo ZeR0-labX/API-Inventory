@@ -17,6 +17,8 @@ api-inventory scan ./source.zip --out ./scan-result --jobs 4 --zip-encoding gbk
 api-inventory scan ./source --out ./scan-result --profile staging,prod --config services.json
 ```
 
+If you run `inventory.py` directly, install the project with the same interpreter. On Windows, run `.venv\Scripts\python.exe -m pip install .` from the project directory before scanning with that virtual environment. If a parser dependency cannot be loaded, the command exits before scanning and prints installation instructions to standard error.
+
 `--jobs` defaults to the smaller of 8 and the number of CPU cores. Use a dedicated output directory. Each scan replaces both output files and publishes the report after the CSV. In CI, check the exit code and report status before consuming the results.
 
 ### Service and contract mappings
@@ -36,16 +38,18 @@ Use `specs` to bind a shared contract to a `service_name`. The `exclude_specs` l
 `apis.csv` is sorted by service name, URI, and HTTP method.
 
 ```csv
-method,uri,service_name
-GET,/api/orders/{id},order-service
+method,uri,service_name,file_name
+GET,/api/orders/{id},order-service,OrderController.java
 ```
+
+`file_name` is the basename of the declaration file. It prefers source code when a route is also present in a contract. For contract-only routes, it identifies the contract file or the file containing the referenced Path Item. The JSON report includes the same field alongside full evidence paths.
 
 `scan-report.json` contains the scan status, file count, route count, active profiles, elapsed time, diagnostics, and evidence for each route. The `classification` field is `source_only`, `spec_only`, or `both`. The inventory describes declarations in source files and local contracts. Check deployment policies separately to determine public exposure.
 
 | Exit code | Result |
 |---|---|
 | 0 | Scan completed and both output files were published. |
-| 1 | Input validation, configuration, or publication failed. Details are written to standard error. |
+| 1 | A dependency, input validation, configuration, or publication failed. Details are written to standard error. |
 | 2 | Scan partially completed. The output contains confirmed routes and diagnostics that require review. |
 
 ### Verification and coverage
@@ -75,6 +79,8 @@ api-inventory scan ./source.zip --out ./scan-result --jobs 4 --zip-encoding gbk
 api-inventory scan ./source --out ./scan-result --profile staging,prod --config services.json
 ```
 
+如果直接运行 `inventory.py`，请用同一个 Python 解释器安装项目。在 Windows 上使用 `.venv` 时，先在项目目录执行 `.venv\Scripts\python.exe -m pip install .`。若解析依赖无法加载，命令会在扫描前退出，并把安装提示写到标准错误。
+
 `--jobs` 默认为 CPU 核心数与 8 中较小的值。使用独立输出目录。重复运行会替换该目录中的两份结果。报告在 CSV 发布后写入，CI 应结合进程退出码和报告状态读取本次结果。
 
 ### 服务与契约映射
@@ -94,16 +100,18 @@ api-inventory scan ./source --out ./scan-result --profile staging,prod --config 
 `apis.csv` 按服务名、URI、方法排序，示例：
 
 ```csv
-method,uri,service_name
-GET,/api/orders/{id},order-service
+method,uri,service_name,file_name
+GET,/api/orders/{id},order-service,OrderController.java
 ```
+
+`file_name` 是接口声明的文件名。同一路由有源码和契约记录时优先取源码文件名。仅有契约记录时，取契约文件名或被引用的 Path Item 所在文件名。JSON 报告也包含此字段，并保留完整的相对路径作为证据。
 
 `scan-report.json` 提供扫描状态、文件数、接口数、活动 profile、耗时、诊断和逐路由证据。`classification` 为 `source_only`、`spec_only` 或 `both`。路由代表源码或本地契约中的声明，公网暴露需结合部署侧策略核实。
 
 | 退出码 | 结果 |
 |---|---|
 | 0 | 完成，写出两份文件 |
-| 1 | 输入、配置或发布失败，错误写入标准错误 |
+| 1 | 依赖、输入、配置或发布失败，错误写入标准错误 |
 | 2 | 部分完成，写出已确认路由及待复核诊断 |
 
 ### 验收及覆盖范围

@@ -70,15 +70,33 @@ class Acceptance(unittest.TestCase):
             self.assertFalse((self.out / "scan-report.json").exists())
             return
         self.csv = (self.out / "apis.csv").read_bytes()
-        self.rows = [tuple(row) for row in list(csv.reader(self.csv.decode().splitlines()))[1:]]
+        header, *rows = csv.reader(self.csv.decode().splitlines())
+        self.assertEqual(header, ["method", "uri", "service_name", "file_name"])
+        self.rows = [tuple(row[:3]) for row in rows]
+        self.file_names = [row[3] for row in rows]
         self.report = json.loads((self.out / "scan-report.json").read_text(encoding="utf-8"))
+        self.assertEqual(self.file_names, [route["file_name"] for route in self.report["route_evidence"]])
         self.codes = {item["code"] for item in self.report["diagnostics"]}
+
+    def test_missing_dependencies_fail_before_scanning(self):
+        """An interpreter without packages reports a setup error and publishes no results."""
+        self.fixture(**{"Demo.java": controller(get("/health"))})
+        process = subprocess.run(
+            [sys.executable, "-E", "-S", str(CLI), "scan", str(self.source), "--out", str(self.out)],
+            capture_output=True, text=True, encoding="utf-8", timeout=10,
+        )
+        self.assertEqual(process.returncode, 1, process.stderr)
+        self.assertIn("Parser dependencies could not be loaded", process.stderr)
+        self.assertIn("tree-sitter-java", process.stderr)
+        self.assertIn("python -m pip install .", process.stderr)
+        self.assertFalse(self.out.exists())
 
     def test_AT01_spring_class_prefix(self):
         self.fixture(**{"Demo.java": controller(get("/orders/{id}"), '@RequestMapping("/api")'),
                         "application.properties": "spring.application.name=order-service"})
         self.scan()
         self.assertEqual(self.rows, [("GET", "/api/orders/{id}", "order-service")])
+        self.assertEqual(self.file_names, ["Demo.java"])
 
     def test_AT02_arrays_constants_duplicates(self):
         body = ('static final String A="/a"; static final String B=A+"b";'
@@ -102,6 +120,7 @@ func main() {
 '''})
         self.scan(config={"services": {".": "user-service"}})
         self.assertEqual(self.rows, [("GET", "/api/v1/users/{id}", "user-service")])
+        self.assertEqual(self.file_names, ["main.go"])
 
     def test_AT04_servemux_patterns(self):
         self.fixture(**{"go.mod": "module demo\ngo 1.22", "main.go": GO + '''
@@ -134,7 +153,7 @@ func main() {
 
     def test_AT07_invalid_input_and_empty_scan(self):
         self.scan()
-        self.assertEqual(self.csv, b"method,uri,service_name\n")
+        self.assertEqual(self.csv, b"method,uri,service_name,file_name\n")
         self.scan(source=self.archive(lambda archive: archive.writestr("a/../escape", "")), code=1)
         self.scan(source=self.base / "missing", code=1)
         self.assertFalse((self.base / "escape").exists())
@@ -154,6 +173,7 @@ func main() {
                         "swagger.yaml": "swagger: '2.0'\nbasePath: /api\npaths:\n  /orders/{orderId}:\n    get: {}"})
         self.scan()
         self.assertEqual(self.rows, [("GET", "/api/orders/{id}", "fixture")])
+        self.assertEqual(self.file_names, ["Demo.java"])
         self.assertEqual(self.report["route_evidence"][0]["classification"], "both")
 
     def test_AT10_operation_servers(self):
@@ -162,6 +182,7 @@ func main() {
             "paths": {"/docs": {"get": {"servers": [{"url": "https://example.org/operation"}]}}}})})
         self.scan()
         self.assertEqual(self.rows, [("GET", "/operation/docs", "fixture")])
+        self.assertEqual(self.file_names, ["openapi.json"])
         self.assertEqual(self.report["route_evidence"][0]["classification"], "spec_only")
 
     def test_AT11_differences_and_ambiguous_servers(self):
@@ -189,6 +210,7 @@ paths:
 """})
         self.scan(code=2)
         self.assertEqual(self.rows, [("GET", "/ok", "fixture")])
+        self.assertEqual(self.file_names, ["items.yaml"])
         self.assertEqual([d["code"] for d in self.report["diagnostics"]].count("REF_ERROR"), 3)
 
     def test_AT13_profile_documents_and_precedence(self):
@@ -235,6 +257,7 @@ interface Contract { @PostMapping("/item") void write(); }
                         "Other.java": controller(get("/unknown"), suffix="implements External")})
         self.scan(code=2)
         self.assertEqual(self.rows, [("GET", "/prefix/item", "fixture"), ("POST", "/prefix/item", "fixture")])
+        self.assertEqual(self.file_names, ["Contract.java", "Contract.java"])
         self.assertTrue({"METHOD_CONDITION_DISJOINT", "DYNAMIC_ROUTE"} <= self.codes)
 
     def test_AT17_mux_host_and_dynamic_receiver(self):

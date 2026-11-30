@@ -10,6 +10,7 @@ Author: Ethan Zeng
 import argparse
 import csv
 import errno
+from importlib import import_module
 import io
 import json
 import os
@@ -24,8 +25,6 @@ from time import monotonic
 from unicodedata import normalize
 from urllib.parse import unquote, urlsplit
 from zipfile import ZipFile, BadZipFile
-
-import yaml
 
 from source_routes import join_paths, parse_source
 
@@ -61,55 +60,59 @@ def error_message(error):
     return f"File system operation failed{location} ({code}{detail})."
 
 
-class BoundedLoader(yaml.SafeLoader):
-    """Load YAML with SafeLoader semantics and explicit limits on aliases, depth, and expanded nodes.
+def parse_yaml(source, yaml):
+    """Load YAML documents after checking syntax and alias expansion budgets."""
+    class BoundedLoader(yaml.SafeLoader):
+        """Load YAML with SafeLoader semantics and explicit limits on aliases, depth, and expanded nodes.
 
-    The limits apply before Python objects are constructed.
-    """
-    yaml_implicit_resolvers = {
-        key: [(tag, regex) for tag, regex in resolvers if tag != "tag:yaml.org,2002:timestamp"]
-        for key, resolvers in yaml.SafeLoader.yaml_implicit_resolvers.items()
-    }
-
-    def __init__(self, stream):
-        """Initialize per-stream counters before PyYAML reads any documents."""
-        super().__init__(stream)
-        self.depth = self.aliases = self.nodes = 0
-
-    def compose_node(self, parent, index):
-        """Count syntax nodes and aliases while the YAML graph is being composed.
-
-        Restore the depth counter even if composition fails.
+        The limits apply before Python objects are constructed.
         """
-        self.depth += 1
-        self.nodes += 1
-        if self.check_event(yaml.AliasEvent):
-            self.aliases += 1
-        if self.depth > 64 or self.aliases > 50 or self.nodes > 100_000:
-            raise Limit("YAML document exceeds the depth, alias, or node limit.")
-        try:
-            return super().compose_node(parent, index)
-        finally:
-            self.depth -= 1
+        yaml_implicit_resolvers = {
+            key: [(tag, regex) for tag, regex in resolvers if tag != "tag:yaml.org,2002:timestamp"]
+            for key, resolvers in yaml.SafeLoader.yaml_implicit_resolvers.items()
+        }
 
-    def construct_document(self, node):
-        """Walk the composed graph before construction.
+        def __init__(self, stream):
+            """Initialize per-stream counters before PyYAML reads any documents."""
+            super().__init__(stream)
+            self.depth = self.aliases = self.nodes = 0
 
-        Count repeated alias targets on every visit so recursive aliases and large alias
-        expansions exhaust the budget.
-        """
-        remaining = 100_000
-        stack = [(node, 1)]
-        while stack:
-            item, depth = stack.pop()
-            remaining -= 1
-            if remaining < 0 or depth > 64:
-                raise Limit("Expanded YAML document exceeds the node or depth limit.")
-            if isinstance(item, yaml.MappingNode):
-                stack.extend((entry, depth + 1) for pair in item.value for entry in pair)
-            elif isinstance(item, yaml.SequenceNode):
-                stack.extend((entry, depth + 1) for entry in item.value)
-        return super().construct_document(node)
+        def compose_node(self, parent, index):
+            """Count syntax nodes and aliases while the YAML graph is being composed.
+
+            Restore the depth counter even if composition fails.
+            """
+            self.depth += 1
+            self.nodes += 1
+            if self.check_event(yaml.AliasEvent):
+                self.aliases += 1
+            if self.depth > 64 or self.aliases > 50 or self.nodes > 100_000:
+                raise Limit("YAML document exceeds the depth, alias, or node limit.")
+            try:
+                return super().compose_node(parent, index)
+            finally:
+                self.depth -= 1
+
+        def construct_document(self, node):
+            """Walk the composed graph before construction.
+
+            Count repeated alias targets on every visit so recursive aliases and large alias
+            expansions exhaust the budget.
+            """
+            remaining = 100_000
+            stack = [(node, 1)]
+            while stack:
+                item, depth = stack.pop()
+                remaining -= 1
+                if remaining < 0 or depth > 64:
+                    raise Limit("Expanded YAML document exceeds the node or depth limit.")
+                if isinstance(item, yaml.MappingNode):
+                    stack.extend((entry, depth + 1) for pair in item.value for entry in pair)
+                elif isinstance(item, yaml.SequenceNode):
+                    stack.extend((entry, depth + 1) for entry in item.value)
+            return super().construct_document(node)
+
+    return list(yaml.load_all(source, Loader=BoundedLoader))
 
 
 def parse_properties(source):
@@ -142,6 +145,8 @@ def parse_worker(kind):
 
     The parent process owns the timeout and can terminate this worker independently.
     """
+    import yaml
+
     raw = sys.stdin.buffer.read()
     try:
         if kind in {"java", "go"}:
@@ -153,7 +158,7 @@ def parse_worker(kind):
             elif kind == "properties":
                 result = parse_properties(source)
             else:
-                result = list(yaml.load_all(source, Loader=BoundedLoader))
+                result = parse_yaml(source, yaml)
         write_reply({"data": result})
     except (ValueError, TypeError, yaml.YAMLError, RecursionError) as error:
         mark = getattr(error, "problem_mark", None)
@@ -963,7 +968,9 @@ class Inventory:
                                        "spec": sorted(sides[True])})
         result = []
         for (service, _, method), items in entries.items():
-            is_spec, uri, _ = min(items, key=lambda item: item[:2])
+            # Use the same primary declaration for the URI and filename.
+            is_spec, uri, primary = min(items, key=lambda item: (item[0], item[1], item[2]["file"]))
+            declaration_file = primary.get("reference_file", primary["file"])
             evidence = sorted((item[2] for item in items), key=lambda item: (
                 item["source_type"], item["file"], sort_field(item["line"]),
                 sort_field(item["pointer"]), record_key(item)))
@@ -973,6 +980,7 @@ class Inventory:
                                 route={"service_name": service, "method": method, "uri": uri},
                                 locations=evidence)
             result.append(dict(service_name=service, uri=uri, method=method,
+                               file_name=PurePosixPath(declaration_file).name,
                                classification="both" if len(kinds) == 2 else "spec_only" if is_spec else "source_only",
                                evidence=evidence))
         return sorted(result, key=lambda item: (item["service_name"], item["uri"], item["method"]))
@@ -1011,8 +1019,9 @@ def publish_results(output, evidence, payload):
         stage = Path(temporary)
         with (stage / files[0]).open("w", encoding="utf-8", newline="") as stream:
             writer = csv.writer(stream, lineterminator="\n")
-            writer.writerow(("method", "uri", "service_name"))
-            writer.writerows((row["method"], row["uri"], row["service_name"]) for row in evidence)
+            columns = ("method", "uri", "service_name", "file_name")
+            writer.writerow(columns)
+            writer.writerows(tuple(row[column] for column in columns) for row in evidence)
         (stage / files[1]).write_text(json.dumps(payload, ensure_ascii=False, indent=2, allow_nan=False) + "\n",
                                       encoding="utf-8", newline="\n")
         for name in files:
@@ -1113,6 +1122,33 @@ def positive_int(value):
     return number
 
 
+def check_dependencies():
+    """Verify parser imports once before starting the scan.
+
+    Import each module to detect missing packages and native extension load
+    failures. A broken runtime is a CLI error, independent of source syntax.
+    """
+    modules = {
+        "yaml": "PyYAML",
+        "tree_sitter": "tree-sitter",
+        "tree_sitter_java": "tree-sitter-java",
+        "tree_sitter_go": "tree-sitter-go",
+    }
+    unavailable = []
+    for module, package in modules.items():
+        try:
+            import_module(module)
+        except (ImportError, OSError) as error:
+            unavailable.append(f"{package} ({error})")
+    if unavailable:
+        packages = ", ".join(unavailable)
+        raise ValueError(
+            f"Parser dependencies could not be loaded: {packages}. "
+            "From the API Inventory project directory, run 'python -m pip install .' "
+            "with the same Python interpreter used to run the scan."
+        )
+
+
 def main():
     """Define the public scan command and map fatal input or publication failures to
     exit code 1.
@@ -1138,8 +1174,10 @@ def main():
                          help="Maximum number of concurrent parser workers (default: up to 8 CPU cores).")
     command.add_argument("--zip-encoding", metavar="ENCODING",
                          help="Filename encoding for ZIP entries without the UTF-8 flag.")
+    args = parser.parse_args()
     try:
-        return scan(parser.parse_args())
+        check_dependencies()
+        return scan(args)
     except (OSError, ValueError, LookupError, BadZipFile, NotImplementedError) as error:
         print(f"api-inventory: {error_message(error)}", file=sys.stderr)
         return 1

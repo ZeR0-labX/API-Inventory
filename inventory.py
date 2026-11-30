@@ -11,6 +11,7 @@ import argparse
 import csv
 import errno
 from importlib import import_module
+from itertools import count
 import io
 import json
 import os
@@ -21,6 +22,7 @@ import subprocess
 import sys
 import tempfile
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime
 from time import monotonic
 from unicodedata import normalize
 from urllib.parse import unquote, urlsplit
@@ -1009,30 +1011,50 @@ def path_shape(uri):
     return "/".join("{}" if re.fullmatch(r"\{[\w.-]+\}", part) else part for part in uri.split("/"))
 
 
-def publish_results(output, evidence, payload):
-    """Stage both UTF-8 outputs before publishing them.
+def publish_results(output, repo_name, evidence, payload):
+    """Publish a CSV and report under a shared repository name and timestamp.
 
-    Replace the report last so callers can use it as the completion marker for the CSV.
+    Stage both files in the output directory. Hard links publish them without
+    replacing existing destinations. On a same-second collision, try the next
+    numeric suffix. Publish the report last to mark the pair complete.
     """
-    files = ("apis.csv", "scan-report.json")
+    slug = re.sub(r"[^\w.-]+", "-", repo_name).strip("._-")[:64] or "repository"
+    timestamp = datetime.now().strftime("%Y%m%dT%H%M%S")
+    prefix = f"{slug}_{timestamp}"
     with tempfile.TemporaryDirectory(dir=output, prefix=".api-inventory-") as temporary:
         stage = Path(temporary)
-        with (stage / files[0]).open("w", encoding="utf-8", newline="") as stream:
+        staged_csv = stage / "inventory.csv"
+        staged_report = stage / "report.json"
+        with staged_csv.open("w", encoding="utf-8", newline="") as stream:
             writer = csv.writer(stream, lineterminator="\n")
             columns = ("method", "uri", "service_name", "file_name")
             writer.writerow(columns)
             writer.writerows(tuple(row[column] for column in columns) for row in evidence)
-        (stage / files[1]).write_text(json.dumps(payload, ensure_ascii=False, indent=2, allow_nan=False) + "\n",
-                                      encoding="utf-8", newline="\n")
-        for name in files:
-            os.replace(stage / name, output / name)
+        staged_report.write_text(json.dumps(payload, ensure_ascii=False, indent=2, allow_nan=False) + "\n",
+                                 encoding="utf-8", newline="\n")
+        for sequence in count(1):
+            stem = prefix if sequence == 1 else f"{prefix}_{sequence}"
+            csv_path = output / f"{stem}.csv"
+            report_path = output / f"{stem}.json"
+            try:
+                os.link(staged_csv, csv_path)
+            except FileExistsError:
+                continue
+            try:
+                os.link(staged_report, report_path)
+            except OSError as error:
+                csv_path.unlink()
+                if isinstance(error, FileExistsError):
+                    continue
+                raise
+            return csv_path, report_path
 
 
-def scan(args):
+def scan(args, *, interactive=False):
     """Run input discovery, bounded parsing, route extraction, reconciliation, and publication.
 
-    Use one output lock per scan and consume parsing results in submission order for
-    deterministic output.
+    Consume parsing results in submission order for deterministic content.
+    Each scan publishes its own pair of files, even when scans share an output directory.
     """
     started = monotonic()
     output = args.out.resolve()
@@ -1040,78 +1062,80 @@ def scan(args):
     if output == source or source.is_file() and output in source.parents:
         raise ValueError("Choose an output directory separate from the scan source.")
     output.mkdir(parents=True, exist_ok=True)
-    marker = output / ".api-inventory.lock"
-    with marker.open("x"):
-        pass
-    try:
-        # Invalidate stale results before parsing. The new report is the publication marker.
-        (output / "scan-report.json").unlink(missing_ok=True)
-        (output / "apis.csv").unlink(missing_ok=True)
-        config_path = args.config.resolve() if args.config else None
-        config = load_config(config_path)
-        if args.zip_encoding:
-            import codecs
-            codecs.lookup(args.zip_encoding)
-        requested = parse_profiles(args.profile)
-        if args.profile is not None and (not requested or any(not re.fullmatch(r"[\w.-]+", p) for p in requested)):
-            raise ValueError("Expected a comma-separated list of valid Spring Boot profile names.")
-        report = Report()
-        parsed = {}
-        invalid_configs = set()
-        count = 0
-        with ThreadPoolExecutor(max_workers=args.jobs) as pool:
-            from collections import deque
-            pending = deque()
+    config_path = args.config.resolve() if args.config else None
+    config = load_config(config_path)
+    if args.zip_encoding:
+        import codecs
+        codecs.lookup(args.zip_encoding)
+    requested = parse_profiles(args.profile)
+    if args.profile is not None and (not requested or any(not re.fullmatch(r"[\w.-]+", p) for p in requested)):
+        raise ValueError("Expected a comma-separated list of valid Spring Boot profile names.")
+    report = Report()
+    parsed = {}
+    invalid_configs = set()
+    count = 0
+    with ThreadPoolExecutor(max_workers=args.jobs) as pool:
+        from collections import deque
+        pending = deque()
 
-            def collect_result():
-                """Collect the oldest submitted result and classify parser errors before indexing
-                successful results.
-                """
-                path, future = pending.popleft()
-                result = future.result()
-                if "error" in result:
-                    if APP.fullmatch(PurePosixPath(path).name):
-                        invalid_configs.add(path)
-                    report.add("SECURITY_LIMIT_EXCEEDED" if result.get("limit") else "PARSE_ERROR",
-                               result["error"], path, result.get("line"))
-                elif isinstance(result["data"], dict) and "error_line" in result["data"]:
-                    report.add("PARSE_ERROR", "Source contains a syntax error.", path, result["data"]["error_line"])
-                else:
-                    parsed[path] = result["data"]
+        def collect_result():
+            """Collect the oldest submitted result and classify parser errors before indexing
+            successful results.
+            """
+            path, future = pending.popleft()
+            result = future.result()
+            if "error" in result:
+                if APP.fullmatch(PurePosixPath(path).name):
+                    invalid_configs.add(path)
+                report.add("SECURITY_LIMIT_EXCEEDED" if result.get("limit") else "PARSE_ERROR",
+                           result["error"], path, result.get("line"))
+            elif isinstance(result["data"], dict) and "error_line" in result["data"]:
+                report.add("PARSE_ERROR", "Source contains a syntax error.", path, result["data"]["error_line"])
+            else:
+                parsed[path] = result["data"]
 
-            for path, raw in read_inputs(source, output, args.zip_encoding, config_path, report):
-                count += 1
-                pending.append((path, pool.submit(parse_file, path, raw)))
-                # Bound queued file contents and preserve input order when collecting failures.
-                if len(pending) >= args.jobs:
-                    collect_result()
-            while pending:
+        for path, raw in read_inputs(source, output, args.zip_encoding, config_path, report):
+            count += 1
+            pending.append((path, pool.submit(parse_file, path, raw)))
+            # Bound queued file contents and preserve input order when collecting failures.
+            if len(pending) >= args.jobs:
                 collect_result()
-        name = source.stem if source.is_file() else source.name
-        invalid_configs.update(item["file"] for item in report.diagnostics if item["file"]
-                               and APP.fullmatch(PurePosixPath(item["file"]).name))
-        inventory = Inventory(report, name or "root", dict(sorted(parsed.items())), config, requested,
-                              invalid_configs)
-        inventory.collect_java_routes()
-        for path, data in inventory.parsed.items():
-            if path.endswith(".go"):
-                inventory.collect_go_routes(path, data)
-        inventory.collect_contracts()
-        evidence = inventory.merge_routes()
-        active_views = {tuple(inventory.views[root][2]) for root in inventory.used}
-        if not active_views:
-            active_views = {tuple(view[2]) for view in inventory.views.values() if view[2]}
-        effective_profile = (list(next(iter(active_views))) if len(active_views) == 1 else list(requested))
-        payload = dict(status="partial" if report.partial else "complete", files_scanned=count,
-                       apis_found=len(evidence), effective_profile=effective_profile,
-                       duration_ms=round((monotonic() - started) * 1000), route_evidence=evidence,
-                       diagnostics=sorted(report.diagnostics, key=lambda item: (
-                           item["code"], sort_field(item["file"]), sort_field(item["line"]),
-                           item["message"], record_key(item))))
-        publish_results(output, evidence, payload)
-        return 2 if report.partial else 0
-    finally:
-        marker.unlink()
+        while pending:
+            collect_result()
+    name = source.stem if source.is_file() else source.name
+    invalid_configs.update(item["file"] for item in report.diagnostics if item["file"]
+                           and APP.fullmatch(PurePosixPath(item["file"]).name))
+    inventory = Inventory(report, name or "root", dict(sorted(parsed.items())), config, requested,
+                          invalid_configs)
+    inventory.collect_java_routes()
+    for path, data in inventory.parsed.items():
+        if path.endswith(".go"):
+            inventory.collect_go_routes(path, data)
+    inventory.collect_contracts()
+    evidence = inventory.merge_routes()
+    active_views = {tuple(inventory.views[root][2]) for root in inventory.used}
+    if not active_views:
+        active_views = {tuple(view[2]) for view in inventory.views.values() if view[2]}
+    effective_profile = (list(next(iter(active_views))) if len(active_views) == 1 else list(requested))
+    payload = dict(status="partial" if report.partial else "complete", files_scanned=count,
+                   apis_found=len(evidence), effective_profile=effective_profile,
+                   duration_ms=round((monotonic() - started) * 1000), route_evidence=evidence,
+                   diagnostics=sorted(report.diagnostics, key=lambda item: (
+                       item["code"], sort_field(item["file"]), sort_field(item["line"]),
+                       item["message"], record_key(item))))
+    csv_path, report_path = publish_results(output, name or "root", evidence, payload)
+    print(f"CSV inventory: {csv_path}", flush=True)
+    print(f"Scan report: {report_path}", flush=True)
+    if interactive:
+        print(f"Scan {payload['status']}: {count} file(s) scanned, {len(evidence)} route(s) found.",
+              flush=True)
+        if report.partial:
+            for diagnostic in payload["diagnostics"]:
+                location = diagnostic["file"] or "scan"
+                if diagnostic["line"] is not None:
+                    location += f":{diagnostic['line']}"
+                print(f"{location} [{diagnostic['code']}] {diagnostic['message']}", file=sys.stderr)
+    return 2 if report.partial else 0
 
 
 def positive_int(value):
@@ -1149,7 +1173,25 @@ def check_dependencies():
         )
 
 
-def main():
+def prompt_scan_args():
+    """Read scan paths from an interactive run console.
+
+    Accept paths pasted with surrounding double quotes and use a predictable
+    output directory under the working directory when no output is supplied.
+    """
+    try:
+        source = input("Source directory or ZIP archive: ").strip().strip('"')
+        if not source:
+            raise ValueError("Enter a source directory or ZIP archive.")
+        name = Path(source).resolve().name or "source"
+        default_output = Path("scan-results") / name
+        output = input(f"Output directory [{default_output}]: ").strip().strip('"')
+    except EOFError as error:
+        raise ValueError("No console input is available. Supply the scan command and paths as arguments.") from error
+    return ["scan", f"--out={output or default_output}", "--", source]
+
+
+def main(*, interactive=False):
     """Define the public scan command and map fatal input or publication failures to
     exit code 1.
     """
@@ -1165,7 +1207,7 @@ def main():
     )
     command.add_argument("source", type=Path, help="Source directory or ZIP archive.")
     command.add_argument("--out", type=Path, required=True, metavar="DIR",
-                         help="Directory for apis.csv and scan-report.json.")
+                         help="Directory for the uniquely named CSV and JSON scan results.")
     command.add_argument("--config", type=Path, metavar="FILE",
                          help="JSON file with service and contract mappings.")
     command.add_argument("--profile", metavar="PROFILES",
@@ -1174,10 +1216,13 @@ def main():
                          help="Maximum number of concurrent parser workers (default: up to 8 CPU cores).")
     command.add_argument("--zip-encoding", metavar="ENCODING",
                          help="Filename encoding for ZIP entries without the UTF-8 flag.")
-    args = parser.parse_args()
     try:
+        args = parser.parse_args(prompt_scan_args() if interactive else None)
         check_dependencies()
-        return scan(args)
+        return scan(args, interactive=interactive)
+    except KeyboardInterrupt:
+        print("\napi-inventory: Scan interrupted.", file=sys.stderr)
+        return 130
     except (OSError, ValueError, LookupError, BadZipFile, NotImplementedError) as error:
         print(f"api-inventory: {error_message(error)}", file=sys.stderr)
         return 1
@@ -1187,4 +1232,4 @@ if __name__ == "__main__":
     if len(sys.argv) == 3 and sys.argv[1] == "_parse":
         parse_worker(sys.argv[2])
     else:
-        sys.exit(main())
+        sys.exit(main(interactive=len(sys.argv) == 1))

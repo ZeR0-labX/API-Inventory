@@ -19,7 +19,11 @@ api-inventory scan ./source --out ./scan-result --profile staging,prod --config 
 
 If you run `inventory.py` directly, install the project with the same interpreter. On Windows, run `.venv\Scripts\python.exe -m pip install .` from the project directory before scanning with that virtual environment. If a parser dependency cannot be loaded, the command exits before scanning and prints installation instructions to standard error.
 
-`--jobs` defaults to the smaller of 8 and the number of CPU cores. Use a dedicated output directory. Each scan replaces both output files and publishes the report after the CSV. In CI, check the exit code and report status before consuming the results.
+#### Run interactively in PyCharm
+
+Select the Python interpreter with the project dependencies installed, then run `inventory.py` without script arguments. Enter the source directory or ZIP path in the Run console. At the output prompt, enter a directory or press Enter to use `scan-results/<source-name>` under the run configuration's working directory. The console shows the output location, fatal errors, and diagnostics for partial scans.
+
+`--jobs` defaults to the smaller of 8 and the number of CPU cores. Each scan publishes a new CSV and JSON pair, preserves earlier results, and prints the two paths. In CI, check the exit code and use the matching report for the current run before consuming its CSV.
 
 ### Service and contract mappings
 
@@ -35,7 +39,7 @@ Use `specs` to bind a shared contract to a `service_name`. The `exclude_specs` l
 
 ### Output
 
-`apis.csv` is sorted by service name, URI, and HTTP method.
+Each scan produces `<repository>_<local timestamp>.csv` and `<repository>_<local timestamp>.json`, for example `spring-petclinic_20261201T010203.csv`. If the name is already in use for that second, both files receive the next numeric suffix (`_2`, `_3`, and so on). The repository name comes from the input directory basename or the ZIP filename without its extension. CSV rows are sorted by service name, URI, and HTTP method.
 
 ```csv
 method,uri,service_name,file_name
@@ -44,7 +48,7 @@ GET,/api/orders/{id},order-service,OrderController.java
 
 `file_name` is the basename of the declaration file. It prefers source code when a route is also present in a contract. For contract-only routes, it identifies the contract file or the file containing the referenced Path Item. The JSON report includes the same field alongside full evidence paths.
 
-`scan-report.json` contains the scan status, file count, route count, active profiles, elapsed time, diagnostics, and evidence for each route. The `classification` field is `source_only`, `spec_only`, or `both`. The inventory describes declarations in source files and local contracts. Check deployment policies separately to determine public exposure.
+The JSON report contains the scan status, file count, route count, active profiles, elapsed time, diagnostics, and evidence for each route. The `classification` field is `source_only`, `spec_only`, or `both`. The inventory describes declarations in source files and local contracts. Check deployment policies separately to determine public exposure.
 
 | Exit code | Result |
 |---|---|
@@ -81,7 +85,11 @@ api-inventory scan ./source --out ./scan-result --profile staging,prod --config 
 
 如果直接运行 `inventory.py`，请用同一个 Python 解释器安装项目。在 Windows 上使用 `.venv` 时，先在项目目录执行 `.venv\Scripts\python.exe -m pip install .`。若解析依赖无法加载，命令会在扫描前退出，并把安装提示写到标准错误。
 
-`--jobs` 默认为 CPU 核心数与 8 中较小的值。使用独立输出目录。重复运行会替换该目录中的两份结果。报告在 CSV 发布后写入，CI 应结合进程退出码和报告状态读取本次结果。
+#### 在 PyCharm 控制台交互扫描
+
+选择已安装项目依赖的 Python 解释器，直接运行 `inventory.py`，运行配置中的脚本参数留空。在 Run 控制台输入源码目录或 ZIP 路径，再输入输出目录。输出目录直接按 Enter 时，结果保存到运行配置工作目录下的 `scan-results/<源码名称>`。控制台会显示结果位置、导致扫描中止的错误，以及部分完成时的诊断。
+
+`--jobs` 默认为 CPU 核心数与 8 中较小的值。每次扫描都会生成一对新的 CSV 和 JSON 文件，并在控制台显示路径。之前的文件会保留。CI 可结合退出码和本次扫描对应的报告读取 CSV。
 
 ### 服务与契约映射
 
@@ -97,7 +105,7 @@ api-inventory scan ./source --out ./scan-result --profile staging,prod --config 
 
 ### 输出
 
-`apis.csv` 按服务名、URI、方法排序，示例：
+每次扫描生成 `<仓库名>_<系统本地时间戳>.csv` 和 `<仓库名>_<系统本地时间戳>.json`，例如 `spring-petclinic_20261201T010203.csv`。同一秒内重名时，两份文件共用递增后缀 `_2`、`_3` 等。仓库名取源码目录名或去掉扩展名的 ZIP 文件名。CSV 按服务名、URI、方法排序，示例：
 
 ```csv
 method,uri,service_name,file_name
@@ -106,7 +114,7 @@ GET,/api/orders/{id},order-service,OrderController.java
 
 `file_name` 是接口声明的文件名。同一路由有源码和契约记录时优先取源码文件名。仅有契约记录时，取契约文件名或被引用的 Path Item 所在文件名。JSON 报告也包含此字段，并保留完整的相对路径作为证据。
 
-`scan-report.json` 提供扫描状态、文件数、接口数、活动 profile、耗时、诊断和逐路由证据。`classification` 为 `source_only`、`spec_only` 或 `both`。路由代表源码或本地契约中的声明，公网暴露需结合部署侧策略核实。
+JSON 报告提供扫描状态、文件数、接口数、活动 profile、耗时、诊断和逐路由证据。`classification` 为 `source_only`、`spec_only` 或 `both`。路由代表源码或本地契约中的声明，公网暴露需结合部署侧策略核实。
 
 | 退出码 | 结果 |
 |---|---|

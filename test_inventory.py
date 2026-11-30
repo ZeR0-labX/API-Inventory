@@ -1,6 +1,7 @@
 """Acceptance fixtures for the public scan command."""
 
 import csv
+from datetime import datetime
 import json
 import os
 from pathlib import Path
@@ -8,7 +9,10 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 from zipfile import ZipFile, ZIP_DEFLATED
+
+from inventory import publish_results
 
 
 CLI = Path(__file__).with_name("inventory.py")
@@ -61,20 +65,24 @@ class Acceptance(unittest.TestCase):
             path = self.base / "config.json"
             path.write_text(json.dumps(config), encoding="utf-8")
             command += ["--config", str(path)]
+        before = set(self.out.glob("*"))
         process = subprocess.run(command, capture_output=True, text=True, encoding="utf-8",
                                  errors="replace", env=os.environ | {"PYTHONUTF8": "1"})
-        self.assertEqual(process.returncode, code, process.stderr + (
-            (self.out / "scan-report.json").read_text(encoding="utf-8")
-            if (self.out / "scan-report.json").exists() else ""))
+        created = set(self.out.glob("*")) - before
+        self.assertEqual(process.returncode, code, process.stderr + process.stdout)
         if code == 1:
-            self.assertFalse((self.out / "scan-report.json").exists())
+            self.assertFalse(created)
             return
-        self.csv = (self.out / "apis.csv").read_bytes()
+        self.assertEqual(len(created), 2)
+        self.csv_path, = (path for path in created if path.suffix == ".csv")
+        self.report_path = self.csv_path.with_suffix(".json")
+        self.assertIn(self.report_path, created)
+        self.csv = self.csv_path.read_bytes()
         header, *rows = csv.reader(self.csv.decode().splitlines())
         self.assertEqual(header, ["method", "uri", "service_name", "file_name"])
         self.rows = [tuple(row[:3]) for row in rows]
         self.file_names = [row[3] for row in rows]
-        self.report = json.loads((self.out / "scan-report.json").read_text(encoding="utf-8"))
+        self.report = json.loads(self.report_path.read_text(encoding="utf-8"))
         self.assertEqual(self.file_names, [route["file_name"] for route in self.report["route_evidence"]])
         self.codes = {item["code"] for item in self.report["diagnostics"]}
 
@@ -90,6 +98,64 @@ class Acceptance(unittest.TestCase):
         self.assertIn("tree-sitter-java", process.stderr)
         self.assertIn("python -m pip install .", process.stderr)
         self.assertFalse(self.out.exists())
+
+    def test_console_run_uses_default_output_and_reports_parse_errors(self):
+        """Use stdin as a Run console and verify partial results and stderr diagnostics."""
+        self.fixture(**{"Demo.java": controller(get("/health")), "Bad.java": "class Bad {"})
+        process = subprocess.run(
+            [sys.executable, str(CLI)], cwd=self.base, input=f'"{self.source}"\n\n',
+            capture_output=True, text=True, encoding="utf-8", timeout=20,
+            env=os.environ | {"PYTHONUTF8": "1"},
+        )
+        self.assertEqual(process.returncode, 2, process.stderr)
+        self.assertIn("Source directory or ZIP archive:", process.stdout)
+        self.assertIn("Scan partial: 2 file(s) scanned, 1 route(s) found.", process.stdout)
+        self.assertIn("[PARSE_ERROR] Source contains a syntax error.", process.stderr)
+        output = self.base / "scan-results" / self.source.name
+        csv_path, = output.glob("fixture_*.csv")
+        self.assertIn("GET,/health,fixture,Demo.java", csv_path.read_text(encoding="utf-8"))
+
+    def test_repeated_scans_preserve_previous_output(self):
+        """Publish independent file pairs when scanning the same repository twice."""
+        self.fixture(**{"Demo.java": controller(get("/first"))})
+        self.scan()
+        first_csv, first_report = self.csv_path, self.report_path
+        original = first_csv.read_bytes(), first_report.read_bytes()
+        self.fixture(**{"Demo.java": controller(get("/second"))})
+        self.scan()
+        self.assertRegex(self.csv_path.name, r"^fixture_\d{8}T\d{6}(?:_\d+)?\.csv$")
+        self.assertNotEqual(self.csv_path, first_csv)
+        self.assertNotEqual(self.report_path, first_report)
+        self.assertEqual((first_csv.read_bytes(), first_report.read_bytes()), original)
+        self.assertEqual(self.rows, [("GET", "/second", "fixture")])
+
+    def test_same_second_publication_uses_numeric_suffix(self):
+        """Use the shortest available name and preserve complete or partial earlier pairs."""
+        self.out.mkdir()
+        prefix = "fixture_20261201T010203"
+        existing = self.out / f"{prefix}_2.json"
+        existing.write_text("earlier report", encoding="utf-8")
+        with patch("inventory.datetime") as clock:
+            clock.now.return_value = datetime(2026, 12, 1, 1, 2, 3)
+            first_csv, first_report = publish_results(self.out, "fixture", [], {"run": 1})
+            second_csv, second_report = publish_results(self.out, "fixture", [], {"run": 2})
+        self.assertEqual(clock.now.call_args_list, [((), {}), ((), {})])
+        self.assertEqual(first_csv.name, f"{prefix}.csv")
+        self.assertEqual(second_csv.name, f"{prefix}_3.csv")
+        self.assertEqual(second_report, second_csv.with_suffix(".json"))
+        self.assertEqual(json.loads(first_report.read_text(encoding="utf-8")), {"run": 1})
+        self.assertEqual(existing.read_text(encoding="utf-8"), "earlier report")
+        self.assertFalse((self.out / f"{prefix}_2.csv").exists())
+
+    def test_console_run_reports_invalid_source(self):
+        """Show fatal input errors on stderr when paths are entered interactively."""
+        process = subprocess.run(
+            [sys.executable, str(CLI)], input=f"{self.base / 'missing'}\n{self.out}\n",
+            capture_output=True, text=True, encoding="utf-8", timeout=20,
+            env=os.environ | {"PYTHONUTF8": "1"},
+        )
+        self.assertEqual(process.returncode, 1, process.stderr)
+        self.assertIn("Source must be an existing directory or ZIP archive.", process.stderr)
 
     def test_AT01_spring_class_prefix(self):
         self.fixture(**{"Demo.java": controller(get("/orders/{id}"), '@RequestMapping("/api")'),
@@ -278,7 +344,7 @@ func register(m *h.ServeMux) { m.HandleFunc("/dynamic", handler) }
                         "app/openapi.yaml": "openapi: 3.1.0\npaths: {/ok: {get: {}}}"})
         self.scan("--jobs", "1", code=2)
         def stable_report():
-            raw = (self.out / "scan-report.json").read_bytes()
+            raw = self.report_path.read_bytes()
             import re
             return re.sub(rb'^  "duration_ms": \d+,\n', b"", raw, flags=re.M)
         expected = self.csv, stable_report()

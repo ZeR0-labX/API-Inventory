@@ -112,8 +112,8 @@ GET,/api/orders/{id},order-service
 python -m unittest -v
 ```
 
-夹具由测试创建，覆盖需求 AT01–AT18，包括 Spring MVC 继承和方法条件、Spring Boot profile 覆盖、Gin 分组、Go ServeMux、新旧模式、本地契约引用、ZIP 限额和并发输出一致性。
+测试样本由测试创建，覆盖需求 AT01–AT18，包括 Spring MVC 继承和方法条件、Spring Boot profile 覆盖、Gin 分组、Go ServeMux、新旧模式、本地契约引用、ZIP 限额和并发输出一致性。
 
-Windows、Python 3.11.7 下共运行 22 项测试，全部通过。AT18 的固定夹具扫描 3 个文件，并验证 `--jobs 1` 与 `--jobs 4` 的输出字节一致（耗时字段除外）。安装后通过命令入口扫描 1 个 Java 文件，识别 1 条路由，报告耗时 219 ms。
+Windows、Python 3.11.7 下共运行 22 项测试，全部通过。AT18 扫描固定的 3 个测试文件，并验证 `--jobs 1` 与 `--jobs 4` 的输出字节一致（耗时字段除外）。安装后通过命令入口扫描 1 个 Java 文件，识别 1 条路由，报告耗时 219 ms。
 
-当前验收使用本地静态夹具。Spring MVC / Spring Boot 的实际运行时差分对照尚未执行。源码分析采用静态近似，Java 跨文件常量、复杂泛型继承、组合注解和程序式注册，以及 Go 跨函数构建的路由不在当前求值范围。Spring 配置仅覆盖可静态解析的本地配置子集。外部配置和无法确定的路由需要人工复核。
+当前验收使用本地静态测试样本。Spring MVC / Spring Boot 的实际运行时差分对照尚未执行。源码分析采用静态近似，Java 跨文件常量、复杂泛型继承、组合注解和程序式注册，以及 Go 跨函数构建的路由不在当前求值范围。Spring 配置仅覆盖可静态解析的本地配置子集。外部配置和无法确定的路由需要人工复核。

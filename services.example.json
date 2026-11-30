@@ -1,0 +1,15 @@
+{
+  "services": {
+    "apps/orders": "order-service",
+    "apps/payments": "payment-service"
+  },
+  "specs": {
+    "contracts/orders.yaml": {
+      "service_name": "order-service",
+      "path_mode": "public",
+      "public_prefix": "/gateway/orders",
+      "service_prefix": "/api"
+    }
+  },
+  "exclude_specs": ["contracts/vendor"]
+}

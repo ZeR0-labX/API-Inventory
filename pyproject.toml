@@ -1,0 +1,23 @@
+[build-system]
+requires = ["setuptools==75.8.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "api-inventory"
+version = "0.1.0"
+description = "Offline HTTP route inventory for Java and Go projects"
+authors = [{name = "Ethan Zeng"}]
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "tree-sitter==0.25.2",
+    "tree-sitter-java==0.23.5",
+    "tree-sitter-go==0.25.0",
+    "PyYAML==6.0.2",
+]
+
+[project.scripts]
+api-inventory = "inventory:main"
+
+[tool.setuptools]
+py-modules = ["inventory", "source_routes"]

@@ -10,6 +10,22 @@ Author: Ethan Zeng
 import ast
 import re
 
+_FINAL_RE = re.compile(rb"\bfinal\b")
+_SPRING_PREFIX = "org.springframework.web.bind.annotation."
+_SPRING_KNOWN = frozenset({
+    "Controller", "RestController", "RequestMapping", "GetMapping",
+    "PostMapping", "PutMapping", "DeleteMapping", "PatchMapping",
+})
+_SPRING_QUALIFIED = {name: _SPRING_PREFIX + name for name in _SPRING_KNOWN}
+_SPRING_QUALIFIED["Controller"] = "org.springframework.stereotype.Controller"
+_SPRING_WILDCARDS = {name: full.rsplit(".", 1)[0] + ".*" for name, full in _SPRING_QUALIFIED.items()}
+
+GIN_METHODS = "GET POST PUT PATCH HEAD OPTIONS DELETE CONNECT TRACE".split()
+_GIN_ROUTE_METHODS = frozenset({"GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS", "Handle", "Any"})
+_HTTP_ROUTE_METHODS = frozenset({"Handle", "HandleFunc"})
+
+_PARSERS = {}
+
 
 def walk_ast(node):
     """Yield named AST nodes in source order using an explicit depth-first stack."""
@@ -29,18 +45,21 @@ def eval_string(node, constants):
     if node is None:
         return None
     raw = node.text.decode()
-    if raw.startswith("`") and node.type == "raw_string_literal":
+    node_type = node.type
+    if node_type == "raw_string_literal" and raw.startswith("`"):
         return raw[1:-1]
-    if node.type in {"string_literal", "interpreted_string_literal"}:
+    if node_type in {"string_literal", "interpreted_string_literal"}:
         try:
             return ast.literal_eval(raw)
         except (ValueError, SyntaxError):
             return None
-    if node.type == "binary_expression" and node.child_by_field_name("operator").text == b"+":
-        left = eval_string(node.child_by_field_name("left"), constants)
-        right = eval_string(node.child_by_field_name("right"), constants)
-        return left + right if isinstance(left, str) and isinstance(right, str) else None
-    if node.type == "parenthesized_expression":
+    if node_type == "binary_expression":
+        operator = node.child_by_field_name("operator")
+        if operator is not None and operator.text == b"+":
+            left = eval_string(node.child_by_field_name("left"), constants)
+            right = eval_string(node.child_by_field_name("right"), constants)
+            return left + right if isinstance(left, str) and isinstance(right, str) else None
+    if node_type == "parenthesized_expression" and node.named_children:
         return eval_string(node.named_children[0], constants)
     return constants.get(raw)
 
@@ -60,48 +79,65 @@ def extract_java(root):
     Resolve file-local constants here and defer inheritance and service ownership to the
     inventory layer.
     """
-    imports = [n.text.decode() for n in root.named_children if n.type == "import_declaration"]
-    spring = "org.springframework.web.bind.annotation."
-    known = {"Controller", "RestController", "RequestMapping", "GetMapping",
-             "PostMapping", "PutMapping", "DeleteMapping", "PatchMapping"}
-    qualified = {name: spring + name for name in known}
-    qualified["Controller"] = "org.springframework.stereotype.Controller"
+    imports = []
+    imported_names = set()
+    package = ""
+    for child in root.named_children:
+        if child.type == "import_declaration":
+            text = child.text.decode()
+            imports.append(text)
+            parts = text.rstrip(";").split()
+            if len(parts) >= 2 and parts[0] == "import" and parts[1] != "static":
+                imported_names.add(parts[1])
+        elif child.type == "package_declaration" and child.named_children:
+            package = child.named_children[0].text.decode()
+
+    declarations = []
+    type_nodes = []
+    for node in walk_ast(root):
+        node_type = node.type
+        if node_type == "field_declaration":
+            if node.named_children and _FINAL_RE.search(node.named_children[0].text):
+                parent_body = node.parent
+                parent_type = parent_body.parent if parent_body is not None else None
+                owner_node = parent_type.child_by_field_name("name") if parent_type is not None else None
+                if owner_node is not None:
+                    declarations.append((owner_node.text.decode(), node))
+        elif node_type in {"class_declaration", "interface_declaration"}:
+            type_nodes.append(node)
+
     constants, locals_by_type = {}, {}
-    result = []
-    declarations = [
-        n for n in walk_ast(root)
-        if n.type == "field_declaration" and n.named_children
-        and re.search(rb"\bfinal\b", n.named_children[0].text)
-    ]
     # Repeat until forward references among file-local constants stop resolving.
     for _ in range(len(declarations) + 1):
         previous = len(constants)
-        for declaration in declarations:
-            owner = declaration.parent.parent.child_by_field_name("name").text.decode()
+        for owner, declaration in declarations:
             local = locals_by_type.setdefault(owner, {})
+            scope = constants | local
             for child in declaration.named_children:
                 if child.type == "variable_declarator":
-                    found = eval_string(child.child_by_field_name("value"), constants | local)
+                    found = eval_string(child.child_by_field_name("value"), scope)
                     if isinstance(found, str):
                         name = child.child_by_field_name("name").text.decode()
                         local[name] = constants[owner + "." + name] = found
+                        scope[name] = scope[owner + "." + name] = found
         if len(constants) == previous:
             break
 
     def spring_annotations(node):
         """Yield recognized Spring annotations after checking their qualified names or imports."""
         modifiers = next((n for n in node.named_children if n.type == "modifiers"), None)
-        for annotation in modifiers.named_children if modifiers else ():
+        if modifiers is None:
+            return
+        for annotation in modifiers.named_children:
             name = annotation.child_by_field_name("name")
             if name is None:
                 continue
             spelling = name.text.decode()
             short = spelling.rsplit(".", 1)[-1]
-            full = qualified.get(short)
-            if full and (spelling == full or (spelling == short and any(
-                declaration.split()[1].rstrip(";") in {full, full.rsplit(".", 1)[0] + ".*"}
-                for declaration in imports
-            ))):
+            full = _SPRING_QUALIFIED.get(short)
+            if full and (spelling == full or (
+                spelling == short and (full in imported_names or _SPRING_WILDCARDS[short] in imported_names)
+            )):
                 yield short, annotation
 
     def read_mapping(node, scope):
@@ -127,9 +163,8 @@ def extract_java(root):
             return paths, methods, annotation.start_point.row + 1
         return None
 
-    for node in walk_ast(root):
-        if node.type not in {"class_declaration", "interface_declaration"}:
-            continue
+    result = []
+    for node in type_nodes:
         body = node.child_by_field_name("body")
         name_of_type = node.child_by_field_name("name").text.decode()
         scope = constants | locals_by_type.get(name_of_type, {})
@@ -140,15 +175,13 @@ def extract_java(root):
                     for parent in item.named_children if item.type == "type_list" else [item]:
                         parents.append(parent.text.decode().split("<", 1)[0])
         methods = {}
-        for member in body.named_children:
+        for member in body.named_children if body else ():
             if member.type == "method_declaration":
                 name = member.child_by_field_name("name").text.decode()
                 params = member.child_by_field_name("parameters")
                 types = [p.child_by_field_name("type") for p in params.named_children]
                 signature = name + "(" + ",".join(t.text.decode().rsplit(".", 1)[-1] if t else "..." for t in types) + ")"
                 methods[signature] = read_mapping(member, scope)
-        package = next((n.named_children[0].text.decode() for n in root.named_children
-                        if n.type == "package_declaration"), "")
         result.append(dict(name=name_of_type,
                            package=package, imports=imports, parents=parents,
                            controller=any(name in {"Controller", "RestController"}
@@ -156,9 +189,6 @@ def extract_java(root):
                            mapping=read_mapping(node, scope), methods=methods,
                            line=node.start_point.row + 1))
     return result
-
-
-GIN_METHODS = "GET POST PUT PATCH HEAD OPTIONS DELETE CONNECT TRACE".split()
 
 
 def extract_go(root):
@@ -169,13 +199,22 @@ def extract_go(root):
     """
     imports = {}
     constants = {}
-    for node in walk_ast(root):
-        if node.type == "import_spec":
-            path = eval_string(node.child_by_field_name("path"), {})
-            alias = node.child_by_field_name("name")
-            imports[alias.text.decode() if alias else path.split("/")[-1]] = path
+    specs = []
+    for child in root.named_children:
+        if child.type == "import_declaration":
+            for node in walk_ast(child):
+                if node.type == "import_spec":
+                    path = eval_string(node.child_by_field_name("path"), {})
+                    if isinstance(path, str):
+                        alias = node.child_by_field_name("name")
+                        imports[alias.text.decode() if alias else path.split("/")[-1]] = path
+        elif child.type == "const_declaration":
+            specs.extend(n for n in child.named_children if n.type == "const_spec")
+
     gin = {alias for alias, path in imports.items() if path == "github.com/gin-gonic/gin"}
     http = {alias for alias, path in imports.items() if path == "net/http"}
+    gin_types = {a + s for a in gin for s in (".Engine", ".RouterGroup", ".IRouter")}
+    http_servemux = {a + ".ServeMux" for a in http}
     for method in GIN_METHODS:
         for alias in http:
             constants[alias + ".Method" + method.title()] = method
@@ -187,8 +226,6 @@ def extract_go(root):
         for name, expression in zip(names, values.named_children if values else ()):
             scope[name.text.decode()] = eval_string(expression, scope)
 
-    specs = [n for group in root.named_children if group.type == "const_declaration"
-             for n in group.named_children if n.type == "const_spec"]
     for _ in range(len(specs) + 1):
         previous = constants.copy()
         for node in specs:
@@ -206,9 +243,9 @@ def extract_go(root):
             kind = param.child_by_field_name("type")
             if kind:
                 name = kind.text.decode().lstrip("*")
-                if name in {a + s for a in gin for s in (".Engine", ".RouterGroup", ".IRouter")}:
+                if name in gin_types:
                     router_kind = "gin"
-                elif name in {a + ".ServeMux" for a in http}:
+                elif name in http_servemux:
                     router_kind = "http"
                 else:
                     continue
@@ -223,21 +260,23 @@ def extract_go(root):
             """
             if expr is None:
                 return None
-            raw = expr.text.decode()
-            if expr.type == "identifier":
+            expr_type = expr.type
+            if expr_type == "identifier":
+                raw = expr.text.decode()
                 return routers.get(raw, ("http", "") if raw in http else None)
-            if expr.type == "unary_expression" and raw.startswith("&"):
+            if expr_type == "unary_expression" and expr.text.startswith(b"&"):
                 return resolve_router(expr.child_by_field_name("operand"))
-            if expr.type == "composite_literal":
-                typ = expr.child_by_field_name("type").text.decode()
-                if typ in {alias + ".ServeMux" for alias in http}:
+            if expr_type == "composite_literal":
+                typ = expr.child_by_field_name("type")
+                if typ is not None and typ.text.decode() in http_servemux:
                     return "http", ""
-            if expr.type == "parenthesized_expression":
+                return None
+            if expr_type == "parenthesized_expression" and expr.named_children:
                 return resolve_router(expr.named_children[0])
-            if expr.type != "call_expression":
+            if expr_type != "call_expression":
                 return None
             callee = expr.child_by_field_name("function")
-            if callee.type != "selector_expression":
+            if callee is None or callee.type != "selector_expression":
                 return None
             receiver, method = split_selector(callee)
             alias = receiver.text.decode()
@@ -260,9 +299,10 @@ def extract_go(root):
 
             Restore bindings when leaving a block and analyze nested functions independently.
             """
-            if node.type == "func_literal":
+            node_type = node.type
+            if node_type == "func_literal":
                 return
-            if node.type == "block":
+            if node_type == "block":
                 saved_scope, saved_routers = scope.copy(), routers.copy()
                 for child in node.named_children:
                     visit_node(child)
@@ -271,35 +311,34 @@ def extract_go(root):
                 routers.clear()
                 routers.update(saved_routers)
                 return
-            if node.type == "const_spec":
+            if node_type == "const_spec":
                 read_constants(node, scope)
-            if node.type == "call_expression":
+            elif node_type == "call_expression":
                 callee = node.child_by_field_name("function")
-                if callee.type == "selector_expression":
+                if callee is not None and callee.type == "selector_expression":
                     receiver, method = split_selector(callee)
                     router = resolve_router(receiver)
-                    args = node.child_by_field_name("arguments").named_children
-                    line = node.start_point.row + 1
-                    if router and router[0] == "gin" and method in {
-                        "GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS", "Handle", "Any"
-                    }:
-                        # Gin Handle takes an explicit method before the path argument.
-                        path_index = int(method == "Handle")
-                        path = eval_string(args[path_index], scope) if len(args) > path_index else None
-                        if method == "Any":
-                            methods = GIN_METHODS
-                        elif method == "Handle":
-                            methods = [eval_string(args[0], scope) if args else None]
-                        else:
-                            methods = [method]
-                        routes.append(("gin", methods, path, router[1], line))
-                    if router and router[0] == "http" and method in {"Handle", "HandleFunc"}:
-                        pattern = eval_string(args[0], scope) if args else None
-                        routes.append(("http", [], pattern, router[1], line))
+                    if router:
+                        args = node.child_by_field_name("arguments").named_children
+                        line = node.start_point.row + 1
+                        if router[0] == "gin" and method in _GIN_ROUTE_METHODS:
+                            # Gin Handle takes an explicit method before the path argument.
+                            path_index = int(method == "Handle")
+                            path = eval_string(args[path_index], scope) if len(args) > path_index else None
+                            if method == "Any":
+                                methods = GIN_METHODS
+                            elif method == "Handle":
+                                methods = [eval_string(args[0], scope) if args else None]
+                            else:
+                                methods = [method]
+                            routes.append(("gin", methods, path, router[1], line))
+                        elif router[0] == "http" and method in _HTTP_ROUTE_METHODS:
+                            pattern = eval_string(args[0], scope) if args else None
+                            routes.append(("http", [], pattern, router[1], line))
             for child in node.named_children:
                 visit_node(child)
-            if node.type in {"short_var_declaration", "assignment_statement", "var_spec"}:
-                if node.type == "var_spec":
+            if node_type in {"short_var_declaration", "assignment_statement", "var_spec"}:
+                if node_type == "var_spec":
                     names = node.children_by_field_name("name")
                     right = node.child_by_field_name("value")
                 else:
@@ -311,9 +350,8 @@ def extract_go(root):
                     raw = name.text.decode()
                     if index < len(bindings) and bindings[index]:
                         routers[raw] = bindings[index]
-                    elif node.type == "var_spec" and not expressions and (
-                            typ := node.child_by_field_name("type")) and typ.text.decode() in {
-                                alias + ".ServeMux" for alias in http}:
+                    elif node_type == "var_spec" and not expressions and (
+                            typ := node.child_by_field_name("type")) and typ.text.decode() in http_servemux:
                         routers[raw] = ("http", "")
                     else:
                         routers[raw] = None
@@ -330,17 +368,26 @@ def split_selector(node):
     return node.child_by_field_name("operand"), node.child_by_field_name("field").text.decode()
 
 
+def _get_parser(kind):
+    """Return a cached Tree-sitter parser for the given source language."""
+    parser = _PARSERS.get(kind)
+    if parser is None:
+        from tree_sitter import Language, Parser
+        if kind == "java":
+            import tree_sitter_java as grammar
+        else:
+            import tree_sitter_go as grammar
+        parser = Parser(Language(grammar.language()))
+        _PARSERS[kind] = parser
+    return parser
+
+
 def parse_source(kind, data):
     """Parse one source file with its Tree-sitter grammar.
 
     Return the first syntax error line or the adapter result for a valid syntax tree.
     """
-    from tree_sitter import Language, Parser
-    if kind == "java":
-        import tree_sitter_java as grammar
-    else:
-        import tree_sitter_go as grammar
-    root = Parser(Language(grammar.language())).parse(data).root_node
+    root = _get_parser(kind).parse(data).root_node
     if root.has_error:
         error = next((n for n in walk_ast(root) if n.is_error or n.is_missing), root)
         return {"error_line": error.start_point.row + 1}

@@ -12,7 +12,7 @@ import unittest
 from unittest.mock import patch
 from zipfile import ZipFile, ZIP_DEFLATED
 
-from inventory import publish_results
+from inventory import ParseWorkerPool, publish_results
 
 
 CLI = Path(__file__).with_name("inventory.py")
@@ -400,6 +400,61 @@ func main() {
         self.scan(code=2)
         self.assertEqual(self.rows, [("POST", "/override/local", "fixture")])
         self.assertIn("DYNAMIC_ROUTE", self.codes)
+
+    def test_java_enum_anonymous_class_and_static_import(self):
+        """Handle final fields in enums and anonymous classes as well as static imports."""
+        self.fixture(**{
+            "Demo.java": (
+                "import static java.util.Collections.emptyList;\n"
+                + SPRING
+                + """
+enum Status {
+    OK;
+    final String label = "ok";
+}
+@RestController
+class Demo {
+    private static final String PATH = "/safe";
+    private final Runnable task = new Runnable() {
+        final String inner = "/ignored";
+        public void run() {}
+    };
+    @GetMapping(PATH) void read() {}
+}
+"""
+            ),
+            "main.go": GO + """
+import g "github.com/gin-gonic/gin"
+func main() {
+    matrix := [][]int{{1, 2}, {3, 4}}
+    _ = matrix
+    g.Default().GET("/go-ok", handler)
+}
+""",
+        })
+        self.scan()
+        self.assertEqual(self.rows, [("GET", "/go-ok", "fixture"), ("GET", "/safe", "fixture")])
+
+    def test_worker_pool_reuses_and_recovers_after_crash(self):
+        """A persistent worker pool reuses processes and respawns cleanly after a worker dies."""
+        java = controller(get("/ok")).encode("utf-8")
+        yaml_doc = b"openapi: 3.1.0\npaths:\n  /spec:\n    get: {}\n"
+        with ParseWorkerPool(1) as pool:
+            first = pool.parse("Demo.java", java)
+            self.assertIn("data", first)
+            worker = pool._all[0]
+            first_pid = worker.proc.pid
+
+            second = pool.parse("openapi.yaml", yaml_doc)
+            self.assertIn("data", second)
+            self.assertEqual(worker.proc.pid, first_pid)
+
+            # Simulate an unexpected worker death and verify automatic recovery.
+            worker.proc.kill()
+            worker.proc.wait()
+            third = pool.parse("Demo.java", java)
+            self.assertIn("data", third)
+            self.assertNotEqual(worker.proc.pid, first_pid)
 
 
 if __name__ == "__main__":

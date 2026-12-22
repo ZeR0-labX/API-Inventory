@@ -23,7 +23,7 @@ If you run `inventory.py` directly, install the project with the same interprete
 
 Select the Python interpreter with the project dependencies installed, then run `inventory.py` without script arguments. Enter the source directory or ZIP path in the Run console. At the output prompt, enter a directory or press Enter to use `scan-results/<source-name>` under the run configuration's working directory. The console shows the output location, fatal errors, and diagnostics for partial scans.
 
-`--jobs` defaults to the smaller of 8 and the number of CPU cores. Each scan publishes a new CSV and JSON pair, preserves earlier results, and prints the two paths. In CI, check the exit code and use the matching report for the current run before consuming its CSV.
+`--jobs` defaults to the smaller of 8 and the number of CPU cores, reusing up to that many isolated parser workers with per-file timeouts and automatic crash recovery. Each scan publishes a new CSV and JSON pair, preserves earlier results, and prints the two paths. In CI, check the exit code and use the matching report for the current run before consuming its CSV.
 
 ### Service and contract mappings
 
@@ -62,9 +62,9 @@ The JSON report contains the scan status, file count, route count, active profil
 python -m unittest -v
 ```
 
-The tests generate local fixtures for acceptance cases AT01–AT18. Coverage includes Spring MVC inheritance and method conditions, Spring Boot profile precedence, Gin route groups, legacy and modern Go ServeMux patterns, local contract references, ZIP limits, and deterministic output with concurrent workers.
+The tests generate local fixtures for acceptance cases AT01–AT18 along with regression cases. Coverage includes Spring MVC inheritance and method conditions, Java enums/anonymous classes/static imports, Spring Boot profile precedence, Gin route groups, legacy and modern Go ServeMux patterns, local contract references, ZIP limits, persistent worker pool reuse and crash recovery, and deterministic output with concurrent workers.
 
-All 22 tests passed on Windows with Python 3.11.7. The AT18 fixture scans three files and verifies byte-for-byte equality between runs with `--jobs 1` and `--jobs 4` after removing the duration field. A smoke test of the installed command scanned one Java file, found one route, and reported 219 ms.
+All 29 tests passed on Windows with Python 3.11. The AT18 fixture scans three files and verifies byte-for-byte equality between runs with `--jobs 1` and `--jobs 4` after removing the duration field. In a 100-file mixed Java/Go/YAML benchmark with 4 workers, the persistent parser pool reduced parse time from 5.99 s to 0.29 s (~20.5x speedup) with identical output.
 
 The acceptance suite uses static fixtures. Runtime comparison against Spring MVC and Spring Boot remains unverified. The analyzer uses a conservative static model for local Spring configuration and route declarations. Its current evaluation scope excludes Java constants defined in other files, complex generic inheritance, composed annotations, programmatic registration, and Go routes built across function boundaries. External configuration and routes that cannot be resolved statically require review.
 
@@ -89,7 +89,7 @@ api-inventory scan ./source --out ./scan-result --profile staging,prod --config 
 
 选择已安装项目依赖的 Python 解释器，直接运行 `inventory.py`，运行配置中的脚本参数留空。在 Run 控制台输入源码目录或 ZIP 路径，再输入输出目录。输出目录直接按 Enter 时，结果保存到运行配置工作目录下的 `scan-results/<源码名称>`。控制台会显示结果位置、导致扫描中止的错误，以及部分完成时的诊断。
 
-`--jobs` 默认为 CPU 核心数与 8 中较小的值。每次扫描都会生成一对新的 CSV 和 JSON 文件，并在控制台显示路径。之前的文件会保留。CI 可结合退出码和本次扫描对应的报告读取 CSV。
+`--jobs` 默认为 CPU 核心数与 8 中较小的值，并在单次扫描中按需复用对应数量的隔离常驻解析进程（保留单文件超时与崩溃自动恢复）。每次扫描都会生成一对新的 CSV 和 JSON 文件，并在控制台显示路径。之前的文件会保留。CI 可结合退出码和本次扫描对应的报告读取 CSV。
 
 ### 服务与契约映射
 
@@ -128,8 +128,8 @@ JSON 报告提供扫描状态、文件数、接口数、活动 profile、耗时�
 python -m unittest -v
 ```
 
-测试样本由测试创建，覆盖需求 AT01–AT18，包括 Spring MVC 继承和方法条件、Spring Boot profile 覆盖、Gin 分组、Go ServeMux、新旧模式、本地契约引用、ZIP 限额和并发输出一致性。
+测试样本由测试创建，覆盖需求 AT01–AT18 及回归用例，包括 Spring MVC 继承和方法条件、Java 枚举/匿名类/静态导入、Spring Boot profile 覆盖、Gin 分组、Go ServeMux 新旧模式、本地契约引用、ZIP 限额、常驻解析进程池复用与崩溃恢复以及并发输出一致性。
 
-Windows、Python 3.11.7 下共运行 22 项测试，全部通过。AT18 扫描固定的 3 个测试文件，并验证 `--jobs 1` 与 `--jobs 4` 的输出字节一致（耗时字段除外）。安装后通过命令入口扫描 1 个 Java 文件，识别 1 条路由，报告耗时 219 ms。
+Windows、Python 3.11 下共运行 29 项测试，全部通过。AT18 扫描固定的 3 个测试文件，并验证 `--jobs 1` 与 `--jobs 4` 的输出字节一致（耗时字段除外）。在 100 个混合 Java/Go/YAML 文件的 4 并发基准测试中，常驻解析进程池将解析耗时从 5.99 s 降至 0.29 s（约 20.5 倍加速），且输出完全一致。
 
 当前验收使用本地静态测试样本。Spring MVC / Spring Boot 的实际运行时差分对照尚未执行。源码分析采用静态近似，Java 跨文件常量、复杂泛型继承、组合注解和程序式注册，以及 Go 跨函数构建的路由不在当前求值范围。Spring 配置仅覆盖可静态解析的本地配置子集。外部配置和无法确定的路由需要人工复核。

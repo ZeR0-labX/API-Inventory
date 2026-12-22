@@ -8,19 +8,24 @@ Author: Ethan Zeng
 """
 
 import argparse
+import codecs
+from collections import deque
 import csv
 import errno
+from functools import lru_cache
 from importlib import import_module
 from itertools import count
 import io
 import json
 import os
 from pathlib import Path, PurePosixPath
+import queue
 import re
 import stat
 import subprocess
 import sys
 import tempfile
+import threading
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from time import monotonic
@@ -36,10 +41,37 @@ ZIP_TOTAL = 512 * MIB
 ZIP_MEMBER = 20 * MIB
 ZIP_ENTRIES = 20_000
 PARSE_TIMEOUT = 5
-MODULES = {"go.mod", "pom.xml", "build.gradle", "build.gradle.kts"}
-METHODS = set("GET PUT POST DELETE OPTIONS HEAD PATCH TRACE CONNECT".split())
+MODULES = frozenset({"go.mod", "pom.xml", "build.gradle", "build.gradle.kts"})
+IGNORED_DIRS = frozenset({".git", "vendor", "target", "build"})
+METHODS = frozenset("GET PUT POST DELETE OPTIONS HEAD PATCH TRACE CONNECT".split())
+CONTRACT_METHODS = frozenset({"get", "put", "post", "delete", "options", "head", "patch", "trace"})
 APP = re.compile(r"application(?:-([\w.-]+))?\.(yaml|yml|properties)$")
 TOKEN = re.compile(r"\$\{([^{}]+)\}")
+_PROP_CONT = re.compile(r"(?<!\\)((?:\\\\)*)\\\r?\n[ \t\f]*")
+_PROP_ESC = re.compile(r"\\(u[0-9a-fA-F]{4}|.)")
+_PROP_KV = re.compile(r"((?:\\.|[^\\\s=:])+)(?:\s*[=:]\s*|\s+)?(.*)")
+_PROFILE_TOKENS = re.compile(r"[\w.-]+|[!&|(),]|\S")
+_PROFILE_NAME = re.compile(r"[\w.-]+")
+_GIN_PARAM = re.compile(r"(?<=/):([^/]+)")
+_GO_VERSION = re.compile(r"(?m)^\s*go\s+1\.(\d+)")
+_GO_GODEBUG = re.compile(r"(?m)^\s*godebug\s*(?:\(\s*)?httpmuxgo121\s*=\s*([01])")
+_MUX_SPLIT = re.compile(r"[ \t]+")
+_MUX_METHOD = re.compile(r"[!#$%&'*+.\^_`|~0-9A-Za-z-]+")
+_MUX_SPACE = re.compile(r"\s")
+_MUX_HOST_BAD = re.compile(r"[{}?#]")
+_MUX_WILDCARD = re.compile(r"\{([^\W\d]\w*)(\.\.\.)?\}")
+_OPENAPI_VER = re.compile(r"3\.[01]\.\d+(?:[-+].*)?")
+_JSON_PTR_BAD_ESC = re.compile(r"~(?![01])")
+_JSON_PTR_INDEX = re.compile(r"0|[1-9]\d*")
+_SERVER_VAR = re.compile(r"[{}]")
+_PATH_SHAPE_PARAM = re.compile(r"\{[\w.-]+\}")
+_SLUG_RE = re.compile(r"[^\w.-]+")
+_PROP_ESCAPES = {"t": "\t", "n": "\n", "r": "\r", "f": "\f"}
+
+
+def path_basename(path):
+    """Return the final segment of a slash-separated path."""
+    return path.rsplit("/", 1)[-1]
 
 
 class Limit(ValueError):
@@ -62,8 +94,9 @@ def error_message(error):
     return f"File system operation failed{location} ({code}{detail})."
 
 
-def parse_yaml(source, yaml):
-    """Load YAML documents after checking syntax and alias expansion budgets."""
+@lru_cache(maxsize=1)
+def _bounded_loader(yaml):
+    """Build and cache a SafeLoader subclass enforcing alias, depth, and node limits."""
     class BoundedLoader(yaml.SafeLoader):
         """Load YAML with SafeLoader semantics and explicit limits on aliases, depth, and expanded nodes.
 
@@ -114,7 +147,12 @@ def parse_yaml(source, yaml):
                     stack.extend((entry, depth + 1) for entry in item.value)
             return super().construct_document(node)
 
-    return list(yaml.load_all(source, Loader=BoundedLoader))
+    return BoundedLoader
+
+
+def parse_yaml(source, yaml):
+    """Load YAML documents after checking syntax and alias expansion budgets."""
+    return list(yaml.load_all(source, Loader=_bounded_loader(yaml)))
 
 
 def parse_properties(source):
@@ -125,31 +163,25 @@ def parse_properties(source):
     """
     def decode(text):
         """Decode Java properties escapes, including Unicode escapes."""
-        return re.sub(r"\\(u[0-9a-fA-F]{4}|.)", lambda m:
-                      chr(int(m[1][1:], 16)) if m[1].startswith("u") and len(m[1]) == 5
-                      else {"t": "\t", "n": "\n", "r": "\r", "f": "\f"}.get(m[1], m[1]), text)
+        return _PROP_ESC.sub(lambda m:
+                             chr(int(m[1][1:], 16)) if m[1].startswith("u") and len(m[1]) == 5
+                             else _PROP_ESCAPES.get(m[1], m[1]), text)
 
     docs = [{}]
-    source = re.sub(r"(?<!\\)((?:\\\\)*)\\\r?\n[ \t\f]*", r"\1", source)
+    source = _PROP_CONT.sub(r"\1", source)
     for line in source.splitlines():
         line = line.lstrip()
         if line in {"#---", "!---"}:
             docs.append({})
         elif line and not line.startswith(("#", "!")):
-            match = re.match(r"((?:\\.|[^\\\s=:])+)(?:\s*[=:]\s*|\s+)?(.*)", line)
+            match = _PROP_KV.match(line)
             if match:
                 docs[-1][decode(match[1])] = decode(match[2])
     return docs
 
 
-def parse_worker(kind):
-    """Parse one file from standard input and write a JSON result to standard output.
-
-    The parent process owns the timeout and can terminate this worker independently.
-    """
-    import yaml
-
-    raw = sys.stdin.buffer.read()
+def _parse_payload(kind, raw, yaml):
+    """Parse one raw file payload and return a structured worker reply dict."""
     try:
         if kind in {"java", "go"}:
             result = parse_source(kind, raw)
@@ -161,11 +193,47 @@ def parse_worker(kind):
                 result = parse_properties(source)
             else:
                 result = parse_yaml(source, yaml)
-        write_reply({"data": result})
+        return {"data": result}
     except (ValueError, TypeError, yaml.YAMLError, RecursionError) as error:
         mark = getattr(error, "problem_mark", None)
-        write_reply({"error": str(error), "line": mark.line + 1 if mark else getattr(error, "lineno", None),
-              "limit": isinstance(error, (Limit, RecursionError))})
+        return {"error": str(error), "line": mark.line + 1 if mark else getattr(error, "lineno", None),
+                "limit": isinstance(error, (Limit, RecursionError))}
+
+
+def parse_worker(kind):
+    """Parse one file from standard input and write a JSON result to standard output.
+
+    The parent process owns the timeout and can terminate this worker independently.
+    """
+    import yaml
+
+    raw = sys.stdin.buffer.read()
+    write_reply(_parse_payload(kind, raw, yaml))
+
+
+def parse_worker_loop():
+    """Serve length-framed parse requests over stdin/stdout until EOF."""
+    import yaml
+
+    stdin = sys.stdin.buffer
+    stdout = sys.stdout.buffer
+    while True:
+        header_line = stdin.readline()
+        if not header_line:
+            break
+        header = json.loads(header_line)
+        remaining = header["size"]
+        chunks = []
+        while remaining > 0:
+            chunk = stdin.read(remaining)
+            if not chunk:
+                return
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        raw = chunks[0] if len(chunks) == 1 else b"".join(chunks)
+        reply = _parse_payload(header["kind"], raw, yaml)
+        stdout.write(json.dumps(reply, ensure_ascii=True, allow_nan=False).encode("ascii") + b"\n")
+        stdout.flush()
 
 
 def write_reply(result):
@@ -193,15 +261,18 @@ def is_within(path, base):
 
 def is_ignored(path):
     """Identify generated, vendored, and test inputs outside the default scan scope."""
-    return (bool(set(path.split("/")) & {".git", "vendor", "target", "build"})
+    return (not IGNORED_DIRS.isdisjoint(path.split("/"))
             or "/src/test/" in "/" + path + "/" or path.endswith("_test.go"))
 
 
 def is_scan_input(path):
     """Select supported source files, module markers, and configuration or contract candidates."""
-    return not is_ignored(path) and (PurePosixPath(path).name in MODULES
-                                 or path.endswith((".java", ".go", ".json", ".yaml", ".yml"))
-                                 or APP.fullmatch(PurePosixPath(path).name))
+    if is_ignored(path):
+        return False
+    name = path_basename(path)
+    return (name in MODULES
+            or path.endswith((".java", ".go", ".json", ".yaml", ".yml"))
+            or bool(APP.fullmatch(name)))
 
 
 def read_bounded(stream, limit):
@@ -292,15 +363,136 @@ def is_link(path):
     return bool(getattr(path.lstat(), "st_file_attributes", 0) & 0x400) or path.is_symlink()
 
 
+class _ParseWorker:
+    """Manage one persistent isolated parser subprocess with per-file timeout and crash recovery."""
+    def __init__(self, timeout=PARSE_TIMEOUT):
+        self.timeout = timeout
+        self.proc = None
+
+    def _ensure_started(self):
+        if self.proc is None or self.proc.poll() is not None:
+            self.close()
+            self.proc = subprocess.Popen(
+                [sys.executable, str(Path(__file__).resolve()), "_parse_loop"],
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            )
+        return self.proc
+
+    def parse(self, suffix, raw):
+        proc = self._ensure_started()
+        timed_out = threading.Event()
+
+        def kill_on_timeout():
+            timed_out.set()
+            try:
+                proc.kill()
+            except OSError:
+                pass
+
+        timer = threading.Timer(self.timeout, kill_on_timeout)
+        timer.daemon = True
+        timer.start()
+        header = json.dumps({"kind": suffix, "size": len(raw)}, ensure_ascii=True).encode("ascii") + b"\n"
+        try:
+            proc.stdin.write(header)
+            if raw:
+                proc.stdin.write(raw)
+            proc.stdin.flush()
+            line = proc.stdout.readline()
+        except OSError:
+            line = b""
+        finally:
+            timer.cancel()
+
+        if timed_out.is_set():
+            self.close()
+            return {"error": "Parser exceeded the per-file time limit.", "limit": True}
+        if not line:
+            stderr_bytes = b""
+            try:
+                if proc.stderr:
+                    stderr_bytes = proc.stderr.read()
+            except OSError:
+                pass
+            returncode = proc.wait()
+            self.close()
+            stderr_text = stderr_bytes.decode("utf-8", errors="replace").strip()
+            return {"error": stderr_text.splitlines()[-1] if stderr_text else f"Parser exited {returncode}"}
+        return json.loads(line)
+
+    def close(self):
+        proc = self.proc
+        self.proc = None
+        if proc is None:
+            return
+        for stream in (proc.stdin, proc.stdout, proc.stderr):
+            if stream is not None:
+                try:
+                    stream.close()
+                except OSError:
+                    pass
+        try:
+            proc.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            try:
+                proc.kill()
+                proc.wait(timeout=2)
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+
+
+class ParseWorkerPool:
+    """Reuse up to max_workers persistent parser subprocesses across a scan."""
+    def __init__(self, max_workers, timeout=PARSE_TIMEOUT):
+        self._available = queue.SimpleQueue()
+        self._all = []
+        self._lock = threading.Lock()
+        self._max_workers = max_workers
+        self._timeout = timeout
+
+    def _acquire(self):
+        try:
+            return self._available.get_nowait()
+        except queue.Empty:
+            worker = _ParseWorker(timeout=self._timeout)
+            with self._lock:
+                self._all.append(worker)
+            return worker
+
+    def parse(self, path, raw):
+        if path_basename(path) in MODULES:
+            return {"data": raw.decode("utf-8-sig", errors="replace")}
+        suffix = path.rsplit(".", 1)[-1] if "." in path_basename(path) else ""
+        worker = self._acquire()
+        try:
+            return worker.parse(suffix, raw)
+        finally:
+            self._available.put(worker)
+
+    def close(self):
+        with self._lock:
+            workers = list(self._all)
+            self._all.clear()
+        for worker in workers:
+            worker.close()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        self.close()
+
+
 def parse_file(path, raw):
     """Parse module markers as text and dispatch other inputs to a disposable worker.
 
     Capture worker failures as structured diagnostics so remaining files can still be
     scanned.
     """
-    suffix = PurePosixPath(path).suffix[1:]
-    if PurePosixPath(path).name in MODULES:
+    name = path_basename(path)
+    if name in MODULES:
         return {"data": raw.decode("utf-8-sig", errors="replace")}
+    suffix = name.rsplit(".", 1)[-1] if "." in name else ""
     try:
         proc = subprocess.run([sys.executable, str(Path(__file__).resolve()), "_parse", suffix],
                               input=raw, capture_output=True, timeout=PARSE_TIMEOUT)
@@ -424,7 +616,7 @@ def matches_profile(expr, chosen):
     """
     if not isinstance(expr, str):
         raise ValueError("Expected a profile expression")
-    tokens = re.findall(r"[\w.-]+|[!&|(),]|\S", expr)
+    tokens = _PROFILE_TOKENS.findall(expr)
     index = 0
 
     def item():
@@ -442,7 +634,7 @@ def matches_profile(expr, chosen):
                 raise ValueError("Unclosed profile expression")
             index += 1
             return result
-        if not re.fullmatch(r"[\w.-]+", token):
+        if not _PROFILE_NAME.fullmatch(token):
             raise ValueError("Invalid profile expression")
         return token in chosen
 
@@ -479,18 +671,20 @@ def resolve_boot_config(configs, requested, report):
     Merge active documents in precedence order, track value provenance, and report settings
     that cannot be resolved from local inputs.
     """
-    def order(item):
-        """Rank a configuration file by location, directory, and format precedence."""
-        path, _ = item
-        folder = str(PurePosixPath(path).parent)
-        location = 3 if "/config/" in "/" + path and "/resources/" not in "/" + path else (
-            2 if "/resources/config/" in "/" + path else 1 if "/resources/" not in "/" + path else 0)
-        return location, folder, path.endswith(".properties"), path
+    entries = []
+    for path, docs in configs:
+        folder = parent_dir(path) or "."
+        padded = "/" + path
+        location = 3 if "/config/" in padded and "/resources/" not in padded else (
+            2 if "/resources/config/" in padded else 1 if "/resources/" not in padded else 0)
+        file_profile = APP.fullmatch(path_basename(path))[1]
+        order_key = (location, folder, path.endswith(".properties"), path)
+        entries.append((order_key, (location, folder), file_profile, path, docs))
+    entries.sort(key=lambda entry: entry[0])
 
-    ordered = sorted(configs, key=order)
     baseline = {}
-    for path, docs in ordered:
-        if APP.fullmatch(PurePosixPath(path).name)[1] is None:
+    for _, _, file_profile, _, docs in entries:
+        if file_profile is None:
             for doc in docs:
                 if ACTIVATION not in doc:
                     baseline.update(doc)
@@ -498,19 +692,21 @@ def resolve_boot_config(configs, requested, report):
     merged, origins = {}, {}
     uncertain = set()
     unresolved_profile = bool(not requested and ACTIVE in baseline
-                              and (not chosen or any(not re.fullmatch(r"[\w.-]+", name) for name in chosen)))
+                              and (not chosen or any(not _PROFILE_NAME.fullmatch(name) for name in chosen)))
     if unresolved_profile:
         chosen = []
         report.add("CONFIG_AMBIGUITY", "Could not resolve active profiles from local Spring configuration.")
-    directories = sorted({order(item)[:2] for item in ordered})
+    active_set = set(chosen or ["default"])
+    by_dir_profile = {}
+    directories = sorted({entry[1] for entry in entries})
+    for _, dir_key, file_profile, path, docs in entries:
+        by_dir_profile.setdefault((dir_key, file_profile), []).append((path, docs))
     for directory in directories:
         for profile in [None, *dict.fromkeys(chosen)]:
-            for path, docs in ordered:
-                if order((path, docs))[:2] != directory or APP.fullmatch(PurePosixPath(path).name)[1] != profile:
-                    continue
+            for path, docs in by_dir_profile.get((directory, profile), ()):
                 for doc in docs:
                     try:
-                        if ACTIVATION in doc and not matches_profile(doc[ACTIVATION], set(chosen or ["default"])):
+                        if ACTIVATION in doc and not matches_profile(doc[ACTIVATION], active_set):
                             continue
                     except (ValueError, RecursionError) as error:
                         report.add("CONFIG_AMBIGUITY", str(error), path)
@@ -523,12 +719,11 @@ def resolve_boot_config(configs, requested, report):
                    origins["spring.config.import"])
         uncertain.update((SPRING_NAME, *PREFIX_KEYS))
     if not requested:
-        for path, docs in ordered:
-            file_profile = APP.fullmatch(PurePosixPath(path).name)[1]
+        for _, _, file_profile, path, docs in entries:
             for doc in docs:
                 relevant = {key for key in (SPRING_NAME, *PREFIX_KEYS) if key in doc and doc[key] != merged.get(key)}
                 try:
-                    inactive = ACTIVATION in doc and not matches_profile(doc[ACTIVATION], set(chosen or ["default"]))
+                    inactive = ACTIVATION in doc and not matches_profile(doc[ACTIVATION], active_set)
                 except (ValueError, RecursionError):
                     inactive = True
                 if relevant and ((file_profile and file_profile not in chosen) or inactive):
@@ -590,16 +785,20 @@ class Inventory:
         self.parsed = parsed
         self.services, self.specs, self.excluded = config
         self.modules = {parent_dir(path)
-                        for path in parsed if PurePosixPath(path).name in MODULES}
+                        for path in parsed if path_basename(path) in MODULES}
+        self.go_modules = sorted({parent_dir(path)
+                                  for path in parsed if path_basename(path) == "go.mod"},
+                                 key=path_depth, reverse=True)
         self.roots = self.modules | self.services.keys() | {""}
+        self.roots_by_depth = sorted(self.roots, key=path_depth, reverse=True)
         configs = {}
         for path, docs in parsed.items():
-            if APP.fullmatch(PurePosixPath(path).name):
+            if APP.fullmatch(path_basename(path)):
                 configs.setdefault(self.service_root(path), []).append((path, [flatten(doc) for doc in docs]))
         self.views = {root: resolve_boot_config(configs.get(root, []), requested, report)
                       for root in sorted(self.roots)}
         for path in invalid_configs:
-            match = APP.fullmatch(PurePosixPath(path).name)
+            match = APP.fullmatch(path_basename(path))
             root = self.service_root(path)
             _, _, chosen, merged, origins = self.views[root]
             if match and (match[1] is None or match[1] in chosen):
@@ -613,13 +812,13 @@ class Inventory:
             mapped = closest_root(root, self.services)
             name = self.services.get(mapped, self.views[root][0])
             if name == "":
-                name = PurePosixPath(root).name or input_name
+                name = path_basename(root) or input_name
                 self.fallback.add(root)
             self.names[root] = name
 
     def service_root(self, path):
         """Return the most specific service or module root for an input file."""
-        return closest_root(path, self.roots)
+        return next((root for root in self.roots_by_depth if is_within(path, root)), "")
 
     def add(self, file, kind, method, uri, raw, rule, *, relative=None, declaration_file=None, **extra):
         """Stage a confirmed route and its declaration evidence for reconciliation.
@@ -646,11 +845,10 @@ class Inventory:
         Use Go module metadata to choose the ServeMux pattern grammar and preserve host
         constraints in evidence.
         """
-        module = closest_root(file, {parent_dir(path)
-                                for path in self.parsed if PurePosixPath(path).name == "go.mod"})
+        module = next((root for root in self.go_modules if is_within(file, root)), "")
         mod = self.parsed.get(join_paths(module, "go.mod").lstrip("/"), "")
-        match = re.search(r"(?m)^\s*go\s+1\.(\d+)", mod)
-        compat = re.search(r"(?m)^\s*godebug\s*(?:\(\s*)?httpmuxgo121\s*=\s*([01])", mod)
+        match = _GO_VERSION.search(mod)
+        compat = _GO_GODEBUG.search(mod)
         modern = compat[1] == "0" if compat else int(match[1]) >= 22 if match else None
         for kind, methods, raw, prefix, line in routes:
             if raw is None or prefix is None or any(m not in METHODS for m in methods):
@@ -658,7 +856,7 @@ class Inventory:
                                 route={"raw_path": raw, "methods": methods})
                 continue
             if kind == "gin":
-                uri = re.sub(r"(?<=/):([^/]+)", r"{\1}", join_paths(prefix, raw))
+                uri = _GIN_PARAM.sub(r"{\1}", join_paths(prefix, raw))
                 for method in methods:
                     self.add(file, "gin", method, uri, raw, "gin_group", line=line, relative=uri)
                 continue
@@ -666,16 +864,16 @@ class Inventory:
                 self.report.add("CONFIG_AMBIGUITY", "Could not determine the ServeMux pattern syntax from Go module settings.", file, line)
                 continue
             method, pattern, host = "ANY", raw, ""
-            if modern and re.search(r"[ \t]", pattern):
-                method, pattern = re.split(r"[ \t]+", pattern, maxsplit=1)
+            if modern and (" " in pattern or "\t" in pattern):
+                method, pattern = _MUX_SPLIT.split(pattern, maxsplit=1)
             if "/" in pattern:
                 host, tail = pattern.split("/", 1)
                 uri = "/" + tail
             else:
                 uri = ""
-            if (not uri or not re.fullmatch(r"[!#$%&'*+.\^_`|~0-9A-Za-z-]+", method)
-                    or (modern and (re.search(r"\s", pattern)
-                                   or (host and (host.startswith(".") or re.search(r"[{}?#]", host)))
+            if (not uri or not _MUX_METHOD.fullmatch(method)
+                    or (modern and (_MUX_SPACE.search(pattern)
+                                   or (host and (host.startswith(".") or _MUX_HOST_BAD.search(host)))
                                    or not valid_mux_path(uri)))):
                 self.report.add("DYNAMIC_ROUTE", "Unsupported ServeMux pattern", file, line, route=raw)
                 continue
@@ -692,18 +890,34 @@ class Inventory:
         Walk the type hierarchy to find class and method mappings, combine their conditions, and
         apply the service prefix.
         """
+        modules_by_depth = sorted(self.modules, key=path_depth, reverse=True)
+        module_cache = {}
+
         def module(file):
             """Find the source module used to resolve Java type references."""
-            return closest_root(file, self.modules) if any(is_within(file, root) for root in self.modules) else self.service_root(file)
+            cached = module_cache.get(file)
+            if cached is None:
+                matched = next((root for root in modules_by_depth if is_within(file, root)), None)
+                cached = matched if matched is not None else self.service_root(file)
+                module_cache[file] = cached
+            return cached
 
         types = {}
         controllers = []
         for path, parsed in self.parsed.items():
             if not path.endswith(".java"):
                 continue
+            mod = module(path)
             for item in parsed:
                 item["file"] = path
-                types.setdefault((module(path), item["name"]), []).append(item)
+                item["_module"] = mod
+                imported = set()
+                for decl in item["imports"]:
+                    parts = decl.rstrip(";").split()
+                    if len(parts) >= 2 and parts[0] == "import" and parts[1] != "static":
+                        imported.add(parts[1])
+                item["_imported"] = imported
+                types.setdefault((mod, item["name"]), []).append(item)
                 if item["controller"]:
                     controllers.append(item)
 
@@ -718,11 +932,12 @@ class Inventory:
             while current:
                 layer = []
                 for child in current:
+                    child_mod = child["_module"]
+                    imported = child["_imported"]
                     for parent in child["parents"]:
                         short = parent.rsplit(".", 1)[-1]
-                        matches = types.get((module(child["file"]), short), [])
+                        matches = types.get((child_mod, short), [])
                         local = child["package"] + "." + short
-                        imported = {i.split()[1].rstrip(";") for i in child["imports"]}
                         candidates = {parent} if "." in parent else {local, *(
                             i[:-1] + short if i.endswith(".*") else i for i in imported)}
                         resolved = [m for m in matches if (m["package"] + "." + short) in candidates]
@@ -822,10 +1037,10 @@ class Inventory:
                 raise ValueError("Missing Path Item reference or invalid JSON Pointer")
             item = docs[0]
             for token in pointer.split("/")[1:]:
-                if re.search(r"~(?![01])", token):
+                if _JSON_PTR_BAD_ESC.search(token):
                     raise ValueError("Invalid JSON Pointer escape")
                 key = token.replace("~1", "/").replace("~0", "~")
-                item = item[int(key)] if isinstance(item, list) and re.fullmatch(r"0|[1-9]\d*", key) else item[key]
+                item = item[int(key)] if isinstance(item, list) and _JSON_PTR_INDEX.fullmatch(key) else item[key]
         if not isinstance(item, dict):
             raise ValueError("Path Item must be an object")
         return item, file, pointer
@@ -844,7 +1059,7 @@ class Inventory:
                     continue
                 if str(doc.get("swagger")) == "2.0":
                     kind = "swagger2"
-                elif re.fullmatch(r"3\.[01]\.\d+(?:[-+].*)?", str(doc.get("openapi"))):
+                elif _OPENAPI_VER.fullmatch(str(doc.get("openapi"))):
                     kind = "openapi3"
                 else:
                     continue
@@ -867,8 +1082,7 @@ class Inventory:
                         self.report.add("REF_ERROR", str(error), file, pointer=pointer)
                         continue
                     for key, operation in item.items():
-                        if key not in {"get", "put", "post", "delete", "options", "head", "patch", "trace"} or (
-                                key == "trace" and kind == "swagger2"):
+                        if key not in CONTRACT_METHODS or (key == "trace" and kind == "swagger2"):
                             continue
                         op_pointer = pointer + "/" + key
                         if not isinstance(operation, dict):
@@ -919,7 +1133,7 @@ class Inventory:
                     prefixes = set()
                     for server in servers:
                         url = server["url"]
-                        if not isinstance(url, str) or re.search(r"[{}]", url):
+                        if not isinstance(url, str) or _SERVER_VAR.search(url):
                             raise ValueError("Unresolved server URL")
                         path = urlsplit(url).path
                         prefixes.add(path.rstrip("/") or "/")
@@ -982,7 +1196,7 @@ class Inventory:
                                 route={"service_name": service, "method": method, "uri": uri},
                                 locations=evidence)
             result.append(dict(service_name=service, uri=uri, method=method,
-                               file_name=PurePosixPath(declaration_file).name,
+                               file_name=path_basename(declaration_file),
                                classification="both" if len(kinds) == 2 else "spec_only" if is_spec else "source_only",
                                evidence=evidence))
         return sorted(result, key=lambda item: (item["service_name"], item["uri"], item["method"]))
@@ -997,7 +1211,7 @@ def valid_mux_path(uri):
             continue
         if part == "{$}" and index == len(parts) - 1:
             continue
-        match = re.fullmatch(r"\{([^\W\d]\w*)(\.\.\.)?\}", part)
+        match = _MUX_WILDCARD.fullmatch(part)
         if not match or match[1] in seen or match[2] and index != len(parts) - 1:
             return False
         seen.add(match[1])
@@ -1008,7 +1222,7 @@ def path_shape(uri):
     """Build a comparison key that ignores ordinary parameter names while preserving
     constrained and multi-segment parameters.
     """
-    return "/".join("{}" if re.fullmatch(r"\{[\w.-]+\}", part) else part for part in uri.split("/"))
+    return "/".join("{}" if _PATH_SHAPE_PARAM.fullmatch(part) else part for part in uri.split("/"))
 
 
 def publish_results(output, repo_name, evidence, payload):
@@ -1018,7 +1232,7 @@ def publish_results(output, repo_name, evidence, payload):
     replacing existing destinations. On a same-second collision, try the next
     numeric suffix. Publish the report last to mark the pair complete.
     """
-    slug = re.sub(r"[^\w.-]+", "-", repo_name).strip("._-")[:64] or "repository"
+    slug = _SLUG_RE.sub("-", repo_name).strip("._-")[:64] or "repository"
     timestamp = datetime.now().strftime("%Y%m%dT%H%M%S")
     prefix = f"{slug}_{timestamp}"
     with tempfile.TemporaryDirectory(dir=output, prefix=".api-inventory-") as temporary:
@@ -1065,17 +1279,15 @@ def scan(args, *, interactive=False):
     config_path = args.config.resolve() if args.config else None
     config = load_config(config_path)
     if args.zip_encoding:
-        import codecs
         codecs.lookup(args.zip_encoding)
     requested = parse_profiles(args.profile)
-    if args.profile is not None and (not requested or any(not re.fullmatch(r"[\w.-]+", p) for p in requested)):
+    if args.profile is not None and (not requested or any(not _PROFILE_NAME.fullmatch(p) for p in requested)):
         raise ValueError("Expected a comma-separated list of valid Spring Boot profile names.")
     report = Report()
     parsed = {}
     invalid_configs = set()
     count = 0
-    with ThreadPoolExecutor(max_workers=args.jobs) as pool:
-        from collections import deque
+    with ParseWorkerPool(args.jobs) as workers, ThreadPoolExecutor(max_workers=args.jobs) as pool:
         pending = deque()
 
         def collect_result():
@@ -1085,7 +1297,7 @@ def scan(args, *, interactive=False):
             path, future = pending.popleft()
             result = future.result()
             if "error" in result:
-                if APP.fullmatch(PurePosixPath(path).name):
+                if APP.fullmatch(path_basename(path)):
                     invalid_configs.add(path)
                 report.add("SECURITY_LIMIT_EXCEEDED" if result.get("limit") else "PARSE_ERROR",
                            result["error"], path, result.get("line"))
@@ -1096,7 +1308,7 @@ def scan(args, *, interactive=False):
 
         for path, raw in read_inputs(source, output, args.zip_encoding, config_path, report):
             count += 1
-            pending.append((path, pool.submit(parse_file, path, raw)))
+            pending.append((path, pool.submit(workers.parse, path, raw)))
             # Bound queued file contents and preserve input order when collecting failures.
             if len(pending) >= args.jobs:
                 collect_result()
@@ -1104,7 +1316,7 @@ def scan(args, *, interactive=False):
             collect_result()
     name = source.stem if source.is_file() else source.name
     invalid_configs.update(item["file"] for item in report.diagnostics if item["file"]
-                           and APP.fullmatch(PurePosixPath(item["file"]).name))
+                           and APP.fullmatch(path_basename(item["file"])))
     inventory = Inventory(report, name or "root", dict(sorted(parsed.items())), config, requested,
                           invalid_configs)
     inventory.collect_java_routes()
@@ -1231,5 +1443,7 @@ def main(*, interactive=False):
 if __name__ == "__main__":
     if len(sys.argv) == 3 and sys.argv[1] == "_parse":
         parse_worker(sys.argv[2])
+    elif len(sys.argv) == 2 and sys.argv[1] == "_parse_loop":
+        parse_worker_loop()
     else:
         sys.exit(main(interactive=len(sys.argv) == 1))
